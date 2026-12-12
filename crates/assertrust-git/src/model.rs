@@ -68,6 +68,39 @@ impl Commit {
     }
 }
 
+/// How many lines one file gained and lost in a comparison ([`Repo::diff_stats`]).
+///
+/// [`Repo::diff_stats`]: crate::Repo::diff_stats
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffStat {
+    /// The path after the change, or before it for a deleted file, as
+    /// [`FileChange::path`] gives it.
+    pub path: String,
+    pub added: u64,
+    pub deleted: u64,
+    /// A binary file: git counts no lines.
+    pub binary: bool,
+}
+
+/// One file's patch ([`Repo::patch`]), maybe cut to a size.
+///
+/// [`Repo::patch`]: crate::Repo::patch
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patch {
+    /// The unified diff as git prints it (`diff --git …`, then the hunks), or its first
+    /// lines.
+    pub text: String,
+    /// Bytes of the whole patch; more than `text` holds when it was cut.
+    pub full_len: usize,
+}
+
+impl Patch {
+    /// Whether lines were left out.
+    pub fn is_cut(&self) -> bool {
+        self.text.len() < self.full_len
+    }
+}
+
 /// Two sides of a change, and the files that differ between them.
 #[derive(Debug, Clone)]
 pub struct Comparison {

@@ -12,6 +12,27 @@
 //! [`Prompt`], keeps verdicts in a [`Cache`] so the same change always gets the same one, and,
 //! with the `llm` feature, asks a model through rig ([`ModelJudge`]). Nothing here runs
 //! unless someone turns the judge on: the rules never need it.
+//!
+//! The same client answers other questions too, for other tools: [`Ask`] sends a system
+//! prompt, a user prompt and a JSON schema, and gets back the JSON and what it cost.
+//!
+//! ```no_run
+//! # #[cfg(feature = "llm")] {
+//! use assertrust_judge::{Ask, ModelJudge};
+//! use serde_json::json;
+//!
+//! let model = ModelJudge::connect("anthropic/claude-sonnet-5-5", None)?; // ANTHROPIC_API_KEY
+//! let schema = json!({
+//!     "type": "object",
+//!     "properties": { "title": { "type": "string" } },
+//!     "required": ["title"],
+//!     "additionalProperties": false,
+//! });
+//! let reply = model.ask("You name pull requests.", "Fix the login redirect", &schema)?;
+//! println!("{} ({} tokens in)", reply.json["title"], reply.usage.input_tokens);
+//! # }
+//! # Ok::<(), String>(())
+//! ```
 
 mod cache;
 mod evidence;
@@ -136,14 +157,8 @@ pub struct Judgment {
 impl Judgment {
     /// Reads a model's answer: the JSON object [`schema`] describes, maybe in a code fence.
     pub fn parse(text: &str) -> Result<Self, String> {
+        let value = parse_json(text)?;
         let text = text.trim();
-        // A model without structured outputs may wrap it anyway.
-        let json = match (text.find('{'), text.rfind('}')) {
-            (Some(start), Some(end)) if start < end => &text[start..=end],
-            _ => text,
-        };
-        let value: Value = serde_json::from_str(json)
-            .map_err(|_| format!("the answer isn't the JSON asked for: {}", shorten(text)))?;
         let verdict = value["verdict"]
             .as_str()
             .and_then(Verdict::parse)
@@ -239,6 +254,40 @@ pub trait Judge: Sync {
     fn judge(&self, prompts: &[Prompt]) -> Vec<Result<Answer, String>>;
 }
 
+/// Something that answers a system prompt and a user prompt with JSON matching a schema: a
+/// model ([`ModelJudge`]), or a stand-in in tests. [`Judge`] asks for verdicts; this asks
+/// anything, so other tools can use the same client.
+pub trait Ask {
+    /// Who answers, as `provider/model`.
+    fn model(&self) -> &str;
+
+    /// Sends `system` and `user` with `schema` as the answer's structured output, and reads
+    /// the JSON that comes back. The schema is the caller's: the answer isn't checked
+    /// against it, only parsed. Err: why there's no answer (no network, a refusal, a
+    /// timeout, text that isn't JSON).
+    fn ask(&self, system: &str, user: &str, schema: &Value) -> Result<Reply, String>;
+}
+
+/// The answer to [`Ask::ask`]: the model's JSON, and what asking cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub json: Value,
+    pub usage: Usage,
+}
+
+/// The JSON in a model's answer: the whole text, or, when a model without structured
+/// outputs wrapped it (in a code fence, or with a sentence around it), the part from the
+/// first `{` to the last `}`.
+pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
+    let text = text.trim();
+    let json = match (text.find('{'), text.rfind('}')) {
+        (Some(start), Some(end)) if start < end => &text[start..=end],
+        _ => text,
+    };
+    serde_json::from_str(json)
+        .map_err(|_| format!("the answer isn't the JSON asked for: {}", shorten(text)))
+}
+
 /// `text`, cut to a line's worth for an error message.
 fn shorten(text: &str) -> String {
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -264,6 +313,41 @@ mod tests {
         assert_eq!(Judgment::parse(fenced).unwrap().verdict, Verdict::Fine);
         assert!(Judgment::parse("probably fine").is_err());
         assert!(Judgment::parse(r#"{"verdict": "great", "reason": ""}"#).is_err());
+    }
+
+    #[test]
+    fn reads_json_answers() {
+        assert_eq!(parse_json(" {\"a\": 1}\n").unwrap(), json!({"a": 1}));
+        let wrapped = "Here it is:\n```json\n{\"a\": [1, {\"b\": 2}]}\n```";
+        assert_eq!(parse_json(wrapped).unwrap(), json!({"a": [1, {"b": 2}]}));
+        assert_eq!(parse_json("[1, 2]").unwrap(), json!([1, 2]));
+        let err = parse_json("I can't help with that").unwrap_err();
+        assert_eq!(
+            err,
+            "the answer isn't the JSON asked for: I can't help with that"
+        );
+    }
+
+    /// A stand-in, as a tool's tests would use one: any `Ask` can be passed around as a
+    /// trait object.
+    #[test]
+    fn a_stand_in_answers_through_the_trait() {
+        struct Canned;
+        impl Ask for Canned {
+            fn model(&self) -> &str {
+                "test/canned"
+            }
+            fn ask(&self, system: &str, user: &str, _schema: &Value) -> Result<Reply, String> {
+                Ok(Reply {
+                    json: json!({ "echo": format!("{system}|{user}") }),
+                    usage: Usage::default(),
+                })
+            }
+        }
+        let model: &dyn Ask = &Canned;
+        let reply = model.ask("s", "u", &json!({"type": "object"})).unwrap();
+        assert_eq!(reply.json["echo"], "s|u");
+        assert_eq!(model.model(), "test/canned");
     }
 
     #[test]

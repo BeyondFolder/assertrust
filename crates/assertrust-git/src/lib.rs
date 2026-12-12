@@ -35,7 +35,8 @@ pub use crate::classify::Classifier;
 pub use crate::error::Error;
 pub use crate::mode::Mode;
 pub use crate::model::{
-    Analysis, ChangeStatus, Commit, Comparison, FileChange, FileKind, ModeKind, Rev, Step,
+    Analysis, ChangeStatus, Commit, Comparison, DiffStat, FileChange, FileKind, ModeKind, Patch,
+    Rev, Step,
 };
 
 use crate::git::Git;
@@ -123,6 +124,46 @@ impl Repo {
             after: Rev::Commit(after.to_owned()),
             files: diff::classify(self.git.diff_trees(before, after)?, classifier),
         })
+    }
+
+    /// Lines added and deleted per file between two commits (SHAs, as [`Repo::resolve`]
+    /// gives them), renames detected as in [`Repo::compare`], in git's order (by path).
+    pub fn diff_stats(&self, before: &str, after: &str) -> Result<Vec<DiffStat>, Error> {
+        self.git.numstat(before, after)
+    }
+
+    /// One changed file's patch between two commits (SHAs, as [`Repo::resolve`] gives
+    /// them) with `git diff-tree -p`, at most `max_bytes` long: cut after the last whole
+    /// line that fits. A rename is shown as one,
+    /// with only the lines that changed. A binary file's patch is git's one line saying so.
+    pub fn patch(
+        &self,
+        before: &str,
+        after: &str,
+        file: &FileChange,
+        max_bytes: usize,
+    ) -> Result<Patch, Error> {
+        let paths: Vec<&str> = [file.path_before.as_deref(), file.path_after.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut text = self.git.patch(before, after, &paths)?;
+        let full_len = text.len();
+        if full_len > max_bytes {
+            let mut end = text.floor_char_boundary(max_bytes);
+            end = text[..end].rfind('\n').map_or(0, |at| at + 1);
+            text.truncate(end);
+        }
+        Ok(Patch { text, full_len })
+    }
+
+    /// The newest tag reachable from `rev`, as `git describe --tags --abbrev=0` finds it
+    /// (annotated or lightweight): the last release, for "what changed since". `None` when
+    /// no tag is reachable, as in a repo with no tags or a shallow clone without the tagged
+    /// commit. A `rev` git doesn't know is an error.
+    pub fn latest_tag(&self, rev: &str) -> Result<Option<String>, Error> {
+        let sha = self.git.rev_parse(rev)?;
+        Ok(self.git.latest_tag(&sha))
     }
 
     /// The repo's git directory, shared by its worktrees (`.git`): a place no commit can

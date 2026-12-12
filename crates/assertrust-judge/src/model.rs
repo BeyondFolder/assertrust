@@ -2,7 +2,11 @@
 //! named `provider/model` (`anthropic/claude-sonnet-5-5`). The key comes from the provider's
 //! usual environment variable, and so does another address (`ANTHROPIC_BASE_URL`, …).
 //!
-//! The answer comes back as structured output matching [`schema`](crate::schema). The
+//! [`ModelJudge`] answers verdicts ([`Judge`]) and any other question ([`Ask`]) the same
+//! way: one request per prompt, at most 16,000 tokens, 180 seconds.
+//!
+//! The answer comes back as structured output matching [`schema`](crate::schema) (or the
+//! caller's schema, for [`Ask`]). The
 //! newest Claude models reject a forced tool call, which is how many libraries ask for
 //! JSON; rig sends the schema as `output_config.format` instead.
 
@@ -17,7 +21,7 @@ use rig_core::wire::{Body, Encoded, Mode, Wire, WireFrame};
 use rig_core::{DynModel, Model};
 use serde_json::Value;
 
-use crate::{Answer, Judge, Judgment, Prompt, Usage, schema};
+use crate::{Answer, Ask, Judge, Judgment, Prompt, Reply, Usage, parse_json, schema};
 
 /// Room for the model's thinking and its one-sentence answer.
 const MAX_TOKENS: u64 = 16_000;
@@ -126,10 +130,24 @@ impl ModelJudge {
         })
     }
 
+    /// Who answers, as `provider/model`. The same as [`Judge::model`] and [`Ask::model`],
+    /// without having to say which.
+    pub fn model(&self) -> &str {
+        &self.spec
+    }
+
     /// The HTTP request that asking about `prompt` sends: method, address and JSON body,
     /// without headers or the address's query (they carry the key).
     pub fn preview(&self, prompt: &Prompt) -> Result<String, String> {
-        let encoded = (self.encode)(self.request(prompt))?;
+        let schema = schema()
+            .try_into()
+            .expect("the answer's schema is a JSON object");
+        self.show(self.request(prompt.system, prompt.user.clone(), schema))
+    }
+
+    /// Method, address and JSON body of `request`, as it would be sent.
+    fn show(&self, request: CompletionRequest) -> Result<String, String> {
+        let encoded = (self.encode)(request)?;
         let request = encoded.request;
         let body = match request.body() {
             Body::Bytes(bytes) => serde_json::from_slice::<Value>(bytes)
@@ -147,12 +165,9 @@ impl ModelJudge {
         Ok(format!("{} {address}\n{body}", request.method()))
     }
 
-    fn request(&self, prompt: &Prompt) -> CompletionRequest {
-        let schema: Schema = schema()
-            .try_into()
-            .expect("the answer's schema is a JSON object");
-        let mut request = CompletionRequest::new(prompt.user.clone())
-            .preamble(prompt.system)
+    fn request(&self, system: &str, user: String, schema: Schema) -> CompletionRequest {
+        let mut request = CompletionRequest::new(user)
+            .preamble(system)
             .output_schema(schema)
             .max_tokens(MAX_TOKENS);
         if let Some(effort) = self.effort {
@@ -161,8 +176,20 @@ impl ModelJudge {
         request
     }
 
-    async fn ask(&self, prompt: &Prompt) -> Result<Answer, String> {
-        let call = self.model.call(self.request(prompt));
+    async fn verdict(&self, prompt: &Prompt) -> Result<Answer, String> {
+        let schema = schema()
+            .try_into()
+            .expect("the answer's schema is a JSON object");
+        let (text, usage) = self
+            .complete(self.request(prompt.system, prompt.user.clone(), schema))
+            .await?;
+        let judgment = Judgment::parse(&text)?;
+        Ok(Answer { judgment, usage })
+    }
+
+    /// Sends `request`: the answer's text and what it cost, or why there's none.
+    async fn complete(&self, request: CompletionRequest) -> Result<(String, Usage), String> {
+        let call = self.model.call(request);
         let response = tokio::time::timeout(TIMEOUT, call)
             .await
             .map_err(|_| format!("no answer within {}s", TIMEOUT.as_secs()))?
@@ -175,8 +202,7 @@ impl ModelJudge {
             output_tokens: response.usage.output_tokens.unwrap_or(0),
             cost: response.usage.cost.as_ref().map(|cost| cost.total),
         };
-        let judgment = Judgment::parse(&response.text())?;
-        Ok(Answer { judgment, usage })
+        Ok((response.text(), usage))
     }
 }
 
@@ -189,7 +215,7 @@ impl Judge for ModelJudge {
         self.runtime.block_on(async {
             let mut answers: Vec<(usize, Result<Answer, String>)> =
                 futures::stream::iter(prompts.iter().enumerate())
-                    .map(|(i, prompt)| async move { (i, self.ask(prompt).await) })
+                    .map(|(i, prompt)| async move { (i, self.verdict(prompt).await) })
                     .buffer_unordered(CONCURRENCY)
                     .collect()
                     .await;
@@ -197,6 +223,30 @@ impl Judge for ModelJudge {
             answers.into_iter().map(|(_, answer)| answer).collect()
         })
     }
+}
+
+impl Ask for ModelJudge {
+    fn model(&self) -> &str {
+        &self.spec
+    }
+
+    fn ask(&self, system: &str, user: &str, schema: &Value) -> Result<Reply, String> {
+        let schema = answer_schema(schema)?;
+        let request = self.request(system, user.to_owned(), schema);
+        let (text, usage) = self.runtime.block_on(self.complete(request))?;
+        Ok(Reply {
+            json: parse_json(&text)?,
+            usage,
+        })
+    }
+}
+
+/// A caller's schema, as rig takes it.
+fn answer_schema(schema: &Value) -> Result<Schema, String> {
+    schema
+        .clone()
+        .try_into()
+        .map_err(|_| "the answer's schema isn't a JSON object".to_owned())
 }
 
 /// A provider's model, erased so every provider looks the same, and how to build what it
@@ -268,6 +318,38 @@ mod tests {
         assert!(preview.contains("\"json_schema\""), "{preview}");
         assert!(preview.contains("# Finding"), "{preview}");
         assert!(!preview.contains("dry-run"), "no key in it: {preview}");
+    }
+
+    /// What `Ask::ask` sends, built the same way, without sending it.
+    #[test]
+    fn asks_with_the_callers_prompts_and_schema() {
+        let model = ModelJudge::offline("anthropic/claude-haiku-5-5", None).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "title": { "type": "string" } },
+            "required": ["title"],
+            "additionalProperties": false,
+        });
+        let request = model.request("Name it.", "# The change".to_owned(), {
+            answer_schema(&schema).unwrap()
+        });
+        let shown = model.show(request).unwrap();
+        assert!(shown.contains("/v1/messages"), "{shown}");
+        assert!(shown.contains("Name it."), "{shown}");
+        assert!(shown.contains("# The change"), "{shown}");
+        assert!(shown.contains("\"title\""), "{shown}");
+        assert!(
+            !shown.contains("coverage-lost"),
+            "not the verdict schema: {shown}"
+        );
+        assert_eq!(model.model(), "anthropic/claude-haiku-5-5");
+    }
+
+    #[test]
+    fn a_schema_that_isnt_an_object_is_refused_before_asking() {
+        let model = ModelJudge::offline("anthropic/claude-haiku-5-5", None).unwrap();
+        let err = Ask::ask(&model, "s", "u", &serde_json::json!("text")).unwrap_err();
+        assert_eq!(err, "the answer's schema isn't a JSON object");
     }
 }
 

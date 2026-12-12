@@ -18,7 +18,7 @@ use std::process::{Command, Output, Stdio};
 
 use crate::diff::{self, RawChange};
 use crate::error::Error;
-use crate::model::{Commit, short};
+use crate::model::{Commit, DiffStat, short};
 
 /// Separates the fields of one commit in `git log` output.
 const FIELD: char = '\x1f';
@@ -349,6 +349,51 @@ impl Git {
         ])
     }
 
+    /// Lines added and deleted per file from `before` to `after` (`--numstat`), renames
+    /// detected as in [`Git::diff_trees`].
+    pub(crate) fn numstat(&self, before: &str, after: &str) -> Result<Vec<DiffStat>, Error> {
+        let output = self.run(&["diff-tree", "-r", "-z", "-M", "--numstat", before, after])?;
+        Ok(parse_numstat(&output))
+    }
+
+    /// The patch from `before` to `after`, limited to `paths` (literal, not globs): both
+    /// paths of a rename, so it shows as one.
+    pub(crate) fn patch(&self, before: &str, after: &str, paths: &[&str]) -> Result<String, Error> {
+        let mut args = vec![
+            "diff-tree",
+            "-r",
+            "-p",
+            "-M",
+            "--no-color",
+            before,
+            after,
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        let output = self.output_with(
+            &args,
+            Extra {
+                env: &[("GIT_LITERAL_PATHSPECS", Path::new("1"))],
+                stdin: None,
+            },
+        )?;
+        if !output.status.success() {
+            return Err(failed(&args, &output));
+        }
+        Ok(stdout(&output))
+    }
+
+    /// The newest tag reachable from `sha`, as `git describe --tags --abbrev=0` finds it:
+    /// annotated or not. `None` when there's none (or git can't say, as in a shallow clone
+    /// without the tagged commit).
+    pub(crate) fn latest_tag(&self, sha: &str) -> Option<String> {
+        let output = self
+            .output(&["describe", "--tags", "--abbrev=0", "--end-of-options", sha])
+            .ok()?;
+        let tag = stdout(&output).trim().to_owned();
+        (output.status.success() && !tag.is_empty()).then_some(tag)
+    }
+
     pub(crate) fn diff_staged(&self, before: &str) -> Result<Vec<RawChange>, Error> {
         self.name_status(&[
             "diff",
@@ -498,6 +543,38 @@ fn failed(args: &[&str], output: &Output) -> Error {
     ))
 }
 
+/// Parses NUL-separated `--numstat` output: `added\tdeleted\tpath`, or for a rename
+/// `added\tdeleted\t` then the old and new paths as their own fields. A binary file
+/// counts `-` lines.
+fn parse_numstat(output: &str) -> Vec<DiffStat> {
+    let mut fields = output.split('\0');
+    let mut stats = Vec::new();
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            // A rename: the old path, then the new one.
+            let (Some(_old), Some(new)) = (fields.next(), fields.next()) else {
+                break;
+            };
+            new
+        } else {
+            path
+        };
+        let lines = added.parse().ok().zip(deleted.parse().ok());
+        stats.push(DiffStat {
+            path: path.to_owned(),
+            added: lines.map_or(0, |(added, _)| added),
+            deleted: lines.map_or(0, |(_, deleted)| deleted),
+            binary: lines.is_none(),
+        });
+    }
+    stats
+}
+
 /// Parses one `git log` record: SHA, parents, author, message.
 fn parse_commit(record: &str) -> Option<Commit> {
     let record = record.trim_start_matches('\n');
@@ -540,6 +617,39 @@ mod tests {
     fn a_root_commit_has_no_parents() {
         let commit = parse_commit("abc\x1f\x1fAda\x1fFirst\n").unwrap();
         assert!(commit.parents.is_empty());
+    }
+
+    #[test]
+    fn parses_numstat() {
+        let output = concat!(
+            "3\t1\tsrc/app.ts\0",
+            "-\t-\tlogo.png\0",
+            "0\t0\t\0old name.ts\0new name.ts\0",
+        );
+        assert_eq!(
+            parse_numstat(output),
+            [
+                DiffStat {
+                    path: "src/app.ts".to_owned(),
+                    added: 3,
+                    deleted: 1,
+                    binary: false
+                },
+                DiffStat {
+                    path: "logo.png".to_owned(),
+                    added: 0,
+                    deleted: 0,
+                    binary: true
+                },
+                DiffStat {
+                    path: "new name.ts".to_owned(),
+                    added: 0,
+                    deleted: 0,
+                    binary: false
+                },
+            ]
+        );
+        assert!(parse_numstat("").is_empty());
     }
 
     #[test]
